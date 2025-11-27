@@ -24,10 +24,6 @@ import sys
 import os
 import math
 
-# TODO: Don't just read the TODO sections in this code.  Remember that
-# one of the goals of this assignment is for you to learn how to use
-# Mininet.
-
 parser = ArgumentParser(description="Bufferbloat tests")
 parser.add_argument(
     "--bw-host", "-B", type=float, help="Bandwidth of host links (Mb/s)", default=1000
@@ -83,6 +79,21 @@ class BBTopo(Topo):
 
         # TODO: Add links with appropriate characteristics
 
+        self.addLink(
+            hosts[0], switch,
+            bw=args.bw_host,
+            delay=f"{args.delay}ms",
+            max_queue_size=args.maxq,
+            use_htb=True,
+        )
+
+        self.addLink(
+            switch, hosts[1],
+            bw=args.bw_net,
+            delay=f"{args.delay}ms",
+            max_queue_size=args.maxq,
+            use_htb=True,
+        )
 
 # Simple wrappers around monitoring utilities.  You are welcome to
 # contribute neatly written (using classes) monitoring scripts for
@@ -125,14 +136,15 @@ def start_qmon(iface: str, interval_sec=0.1, outfile="q.txt") -> Process:
 
 def start_iperf(net: Mininet) -> None:
     """Start iperf server and (TODO) client."""
+    h1 = net.get("h1")
     h2 = net.get("h2")
-    print("Starting iperf server...")
-    # For those who are curious about the -w 16m parameter, it ensures
-    # that the TCP flow is not receiver window limited.  If it is,
-    # there is a chance that the router buffer may not get filled up.
-    server = h2.popen("iperf -s -w 16m")
-    # TODO: Start the iperf client on h1.  Ensure that you create a
-    # long lived TCP flow. You may need to redirect iperf's stdout to avoid blocking.
+
+    server = h2.popen("iperf -s -p 5001 -w 16m", shell=True)
+
+    client = h1.popen(
+        f"iperf -c {h2.IP()} -p 5001 -t {args.time} -i 1 -w 16m > {os.path.join(args.dir, 'iperf.txt')}",
+        shell=True
+    )
 
 
 def start_webserver(net: Mininet) -> List[subprocess.Popen]:
@@ -155,7 +167,11 @@ def start_ping(net: Mininet) -> None:
     # until stdout is read. You can avoid this by runnning popen.communicate() or
     # redirecting stdout
     h1 = net.get("h1")
-    h1.popen(f"echo '' > {os.path.join(args.dir, 'ping.txt')}", shell=True)
+    h2 = net.get("h2")
+    outfile = os.path.join(args.dir, "ping.txt")
+
+    cmd = f"ping -i 0.1 {h2.IP()} > {outfile}"
+    h1.popen(cmd, shell=True)
 
 
 def cleanup_processes() -> None:
@@ -195,12 +211,13 @@ def bufferbloat() -> None:
     # Depending on the order you add links to your network, this
     # number may be 1 or 2.  Ensure you use the correct number.
     #
-    # qmon = start_qmon(iface='s0-eth2',
-    #                  outfile='%s/q.txt' % (args.dir))
-    qmon = None
+    qmon = start_qmon(
+        iface="s0-eth2", 
+        outfile=os.path.join(args.dir, "q.txt")
+    )
 
-    # TODO: Start iperf, webservers, etc.
-    # start_iperf(net)
+    start_iperf(net)
+    start_webserver(net)
 
     # Hint: The command below invokes a CLI which you can use to
     # debug.  It allows you to run arbitrary commands inside your
@@ -216,18 +233,45 @@ def bufferbloat() -> None:
     # Hint: have a separate function to do this and you may find the
     # loop below useful.
     start_time = time()
+    h2 = net.get("h2")
+    fetch_times = []
+
     while True:
-        # do the measurement (say) 3 times.
-        sleep(1)
+        # fetch 3 times per loop
+        for _ in range(3):
+            cmd = f"curl -o /dev/null -s -w '%{{time_total}}\\n' http://{net.get('h1').IP()}/index.html"
+            proc = h2.popen(cmd, shell=True, stdout=subprocess.PIPE)
+            out, _ = proc.communicate()
+
+            try:
+                fetch_times.append(float(out.decode().strip()))
+            except:
+                pass
+
+        sleep(5)
         now = time()
         delta = now - start_time
         if delta > args.time:
             break
+
         print("%.1fs left..." % (args.time - delta))
+
 
     # TODO: compute average (and standard deviation) of the fetch
     # times.  You don't need to plot them.  Just note it in your
     # README and explain.
+
+    if fetch_times:
+        avg = sum(fetch_times) / len(fetch_times)
+        var = sum((x - avg)**2 for x in fetch_times) / len(fetch_times)
+        std = math.sqrt(var)
+
+        print(T.colored(f"Average fetch time: {avg:.3f}s, Std dev: {std:.3f}s", "green"))
+
+        # Save raw times
+        with open(os.path.join(args.dir, "web_times.txt"), "w") as f:
+            for t in fetch_times:
+                f.write(f"{t}\n")
 
     stop_tcpprobe()
     if qmon is not None:
